@@ -6,6 +6,26 @@
 
 专为 **Windows 版 Antigravity 桌面客户端**（Electron）设计的轻量级思考过程（Thought / Thinking）翻译插件，参考 DSH「思考过程机器翻译（cot-translation）」交互习惯打造，在展开思考折叠块时自动、非破坏性地翻译为中文，并完整兼容 `agy-meme`、`agy-conv-stats` 等现有 `app.asar` 客户端补丁。
 
+---
+
+## 🖼️ 效果展示 (Preview)
+
+### 1. 思考折叠块自动汉化 + 一键切换原文 + 代码/Token 保护
+展开「已思考」区块后自动翻译为自然中文，顶部注入紧凑胶囊按钮 **`查看原文`** 与引擎设置 **`⚙`**，并精准保护 `:调皮吐舌:` 等行内代码、路径与技术标识符不被破坏：
+
+<p align="center">
+  <img src="assets/preview-thought.jpg" width="760" alt="思考过程翻译与代码保护展示" />
+</p>
+
+### 2. 完整对话场景与多插件无缝共存
+在日常对话中无感融入原版暗色/玻璃 UI，与 `agy-meme` 表情包、桌面猫猫等现有客户端插件完美共存：
+
+<p align="center">
+  <img src="assets/preview-chat.jpg" width="680" alt="完整对话视图与多插件共存展示" />
+</p>
+
+---
+
 > [!IMPORTANT]
 > **平台与重要标识说明**
 > - **适用平台**：当前仅支持并验证 **Windows 桌面版 Antigravity**（修改 `resources\app.asar`）。**若你在 macOS 或 Linux 上运行，请勿强行修改 `app.asar`**（macOS `.app` 代码签名与 ASAR 完整性校验未在本仓库适配验证）。
@@ -151,7 +171,9 @@ agy-CoT-zh/ (安装后目录名为 agy-cot-zh)
 ├── LICENSE                 # MIT License
 ├── README.md               # AI + 人类双友好安装与使用文档
 ├── assets/
-│   └── logo.svg            # 插件图标
+│   ├── logo.svg            # 插件图标
+│   ├── preview-thought.jpg # 效果展示：思考翻译与技术术语保护
+│   └── preview-chat.jpg    # 效果展示：完整对话视图与多插件共存
 ├── main_ipc.js             # 主进程 IPC 服务（代理/网络/Config/Google+Bing+OpenAI+Ollama）
 ├── preload_ui.js           # 渲染进程双层脚本（翻译缓存层 + 非破坏性 DOM 注入层）
 ├── asar_patcher.js         # 兼容多插件共存的 app.asar 精准读写与 SHA-256 校验器
