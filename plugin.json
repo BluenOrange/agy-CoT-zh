@@ -1,0 +1,18 @@
+{
+  "name": "agy-cot-zh",
+  "displayName": "AGY 思考过程翻译 (COT-ZH)",
+  "description": "在 Antigravity 桌面端思考过程（Thought / Thinking）折叠块展开时自动、非破坏性地翻译为中文，保留代码块与技术术语，支持「查看原文 / 查看译文」一键切换、双层会话缓存及自定义 OpenAI / Ollama 引擎。",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "BluenOrange",
+    "url": "https://github.com/BluenOrange"
+  },
+  "homepage": "https://github.com/BluenOrange/agy-CoT-zh",
+  "repository": "https://github.com/BluenOrange/agy-CoT-zh",
+  "suggestedPrompts": [
+    "AGY 更新后帮我重新应用思考翻译补丁",
+    "检查 AGY 思考过程翻译补丁状态",
+    "卸载 AGY 思考过程翻译客户端补丁"
+  ]
+}
