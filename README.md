@@ -128,7 +128,7 @@ $tmp = Join-Path $env:TEMP "agy-CoT-zh-install"; if (Test-Path $tmp) { Remove-It
 
 2. **两层解耦架构 + 双层会话缓存**
    - **`CotTranslatorService`（翻译服务层）**：内存 LRU（`Map`）+ `sessionStorage` 双层缓存（以引擎签名 + 文本 FNV-1a 哈希为 Key），并发队列限制（3 并发）+ 自动重试。折叠展开、原文译文切换均 0ms 复用缓存。
-   - **`CotDomController`（DOM 注入与调度层）**：自动识别 `button[data-testid="thinking-collapsible-trigger"]`，流式输出尾部段落 `700ms` 防抖，已完结段落即时翻译。
+   - **`CotDomController`（DOM 注入与调度层）**：自动识别 `button[data-testid="thinking-collapsible-trigger"]`，流式输出尾部段落 `700ms` 防抖，已完结段落即时翻译
 
 3. **代码与技术术语保护罩**
    - 翻译前自动提取并替换 `<code>` 节点、反引号行内代码、Windows/POSIX 文件路径、URL、CLI 参数及驼峰/下划线/点号标识符为 `[[T0]]` 占位符，译完无损还原为 `<code class="agy-cot-zh-code">` 等安全 DOM 节点（防 XSS）。
