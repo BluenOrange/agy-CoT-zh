@@ -180,6 +180,19 @@ if ($info.status -eq "already_clean") {
     }
 }
 
+$launcherSetup = Resolve-PluginFile "launcher_setup.ps1"
+if ($launcherSetup) {
+    $uJson = & powershell -NoProfile -ExecutionPolicy Bypass -File $launcherSetup -Action "unregister" -PluginId "agy-cot-zh" -AppDir $resolvedDir
+    if ($LASTEXITCODE -eq 0 -and $uJson) {
+        try {
+            $uObj = $uJson | ConvertFrom-Json
+            if ($uObj.restoredShortcuts -and @($uObj.restoredShortcuts).Count -gt 0) {
+                Write-Host ("🔓 已还原 {0} 个快捷方式为原版直连 Antigravity.exe。" -f @($uObj.restoredShortcuts).Count) -ForegroundColor Cyan
+            }
+        } catch {}
+    }
+}
+
 if ($AutoRestart) {
     $exe = Join-Path $resolvedDir "Antigravity.exe"
     if (Test-Path $exe) {

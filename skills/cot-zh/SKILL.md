@@ -40,9 +40,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 如 Antigravity 安装在非默认目录且已关闭，可附加 `-AppDir "<Antigravity安装目录>"`。
 
+> **v1.1.0 更新后自动续命**：运行 `apply_patch.ps1` 时默认会启用**零常驻更新自愈启动器**（`~/.gemini/config/agy-launcher/`），将桌面 / 开始菜单的 `Antigravity` 快捷方式改为「启动前毫秒级自检（保留原参数与图标）」。此后每次 Antigravity 自动更新覆盖 `app.asar` 后，**下次点开客户端时会自动重打补丁再启动**，通常不再需要手动重跑 `apply_patch.ps1`（如不接管快捷方式可附加 `-NoLauncher`）。
+
 ### 3. 精准卸载客户端补丁（保留 agy-meme / agy-conv-stats 等补丁）
 
-在外部 PowerShell 执行（或退出 Antigravity 后去掉 `-AutoRestart` 执行）：
+在外部 PowerShell 执行（或退出 Antigravity 后去掉 `-AutoRestart` 执行；当已无其他插件使用自愈启动器时会自动还原原始快捷方式）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\agy-cot-zh\uninstall_patch.ps1" -AutoRestart

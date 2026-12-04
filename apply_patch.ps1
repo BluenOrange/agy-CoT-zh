@@ -3,7 +3,8 @@ param(
     [string]$AppDir,
     [switch]$AutoRestart,
     [switch]$Verify,
-    [switch]$ExpectPatched
+    [switch]$ExpectPatched,
+    [switch]$NoLauncher
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -157,8 +158,18 @@ if ($Verify -or $ExpectPatched) {
         exit $res.ExitCode
     }
     $info = ($res.Stdout -split "`r?`n" | Select-Object -Last 1) | ConvertFrom-Json
+    $launcherManifest = Join-Path (Get-UserHome) ".gemini\config\agy-launcher\manifest.json"
+    $launcherReg = $false
+    if (Test-Path -LiteralPath $launcherManifest) {
+        try {
+            $lm = ([System.IO.File]::ReadAllText($launcherManifest, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+            if ($lm.plugins -and ($lm.plugins.PSObject.Properties.Name -contains "agy-cot-zh")) {
+                $launcherReg = $true
+            }
+        } catch {}
+    }
     Write-Host ("ℹ️ Antigravity 目录: {0}" -f $resolvedDir) -ForegroundColor Gray
-    Write-Host ("   版本: {0} | 已注入思考翻译: {1} | Meme 共存: {2} | 会话统计共存: {3}" -f $info.version, $info.patched, $info.memePreserved, $info.convStatsPreserved) -ForegroundColor Cyan
+    Write-Host ("   版本: {0} | 已注入思考翻译: {1} | Meme 共存: {2} | 会话统计共存: {3} | 更新自愈启动器: {4}" -f $info.version, $info.patched, $info.memePreserved, $info.convStatsPreserved, $launcherReg) -ForegroundColor Cyan
     Write-Output $res.Stdout
     exit 0
 }
@@ -208,6 +219,23 @@ Write-Host "✅ AGY 思考过程翻译补丁已成功写入 app.asar！" -Foregr
 Write-Host ("   安装目录: {0}" -f $resolvedDir) -ForegroundColor Gray
 Write-Host ("   版本: {0} | 备份: {1} | Meme 共存: {2} | 会话统计共存: {3}" -f $info.version, $info.backupAction, $info.memePreserved, $info.convStatsPreserved) -ForegroundColor Gray
 Write-Host ("   dist/main.js: {0} -> {1} 字节 | dist/preload.js: {2} -> {3} 字节 | 归档文件数: {4}" -f $info.mainBytes.before, $info.mainBytes.after, $info.preloadBytes.before, $info.preloadBytes.after, $info.packedCount) -ForegroundColor Gray
+
+if (-not $NoLauncher) {
+    $launcherSetup = Resolve-PluginFile "launcher_setup.ps1"
+    if ($launcherSetup) {
+        $pluginRootDir = Split-Path -Parent $patcherPath
+        $lJson = & powershell -NoProfile -ExecutionPolicy Bypass -File $launcherSetup -Action "register" -PluginId "agy-cot-zh" -PluginDir $pluginRootDir -AppDir $resolvedDir
+        if ($LASTEXITCODE -eq 0 -and $lJson) {
+            try {
+                $lObj = $lJson | ConvertFrom-Json
+                $cnt = if ($lObj.hookedShortcuts) { @($lObj.hookedShortcuts).Count } else { 0 }
+                Write-Host ("🛡️ 已启用更新自愈启动器（关联 {0} 个桌面/开始菜单快捷方式，AGY 更新后下次打开将自动重打补丁）" -f $cnt) -ForegroundColor Cyan
+            } catch {}
+        } else {
+            Write-Warning "注册更新自愈启动器时出现警告，但不影响主补丁使用。"
+        }
+    }
+}
 
 if ($AutoRestart) {
     $exe = Join-Path $resolvedDir "Antigravity.exe"
