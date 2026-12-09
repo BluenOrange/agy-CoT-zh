@@ -15,6 +15,7 @@ $ErrorActionPreference = "Stop"
 
 $RUN_REG_PATH = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RUN_VALUE_NAME = "AGYAutoHealGuard"
+$TASK_NAME = "AGYAutoHealGuard"
 
 function Get-UserHome {
     if ($env:USERPROFILE) { return $env:USERPROFILE }
@@ -192,20 +193,53 @@ function Stop-GuardProcess([string]$TargetLauncherDir) {
     if (Test-Path -LiteralPath $stopFile) {
         Remove-Item -LiteralPath $stopFile -Force -ErrorAction SilentlyContinue
     }
+    $lockFile = Join-Path $TargetLauncherDir "guard.lock"
+    if (Test-Path -LiteralPath $lockFile) {
+        Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+    }
     return $pids
+}
+
+function Wait-GuardAlive([string]$TargetLauncherDir, [int]$TimeoutSeconds = 3) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0)
 }
 
 function Start-GuardProcess([string]$TargetLauncherDir) {
     $guardVbs = Join-Path $TargetLauncherDir "guard.vbs"
     $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
-    if ((Test-Path -LiteralPath $guardVbs) -and (Test-Path -LiteralPath $wscriptExe)) {
-        Start-Process -FilePath $wscriptExe -ArgumentList "//B //NoLogo `"$guardVbs`"" -WindowStyle Hidden | Out-Null
-        $deadline = (Get-Date).AddSeconds(3)
-        while ((Get-Date) -lt $deadline) {
-            if ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0) { return $true }
-            Start-Sleep -Milliseconds 100
-        }
+    if (-not ((Test-Path -LiteralPath $guardVbs) -and (Test-Path -LiteralPath $wscriptExe))) {
+        return $false
     }
+
+    # Primary: spawn via WMI Win32_Process.Create under WmiPrvSE.exe so wscript.exe
+    # escapes the caller's Windows Job Object and survives parent/Antigravity exit.
+    try {
+        $cmdLine = "`"$wscriptExe`" //B //NoLogo `"$guardVbs`""
+        $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine } -ErrorAction Stop
+        if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
+            if (Wait-GuardAlive $TargetLauncherDir 3) { return $true }
+        }
+    } catch {}
+
+    # Fallback 1: trigger registered Scheduled Task (also Job-Object-free)
+    if (Test-ScheduledTaskRegistered $TargetLauncherDir) {
+        try {
+            Start-ScheduledTask -TaskName $TASK_NAME -ErrorAction Stop
+            if (Wait-GuardAlive $TargetLauncherDir 3) { return $true }
+        } catch {}
+    }
+
+    # Fallback 2: direct Start-Process
+    try {
+        Start-Process -FilePath $wscriptExe -ArgumentList "//B //NoLogo `"$guardVbs`"" -WindowStyle Hidden | Out-Null
+        if (Wait-GuardAlive $TargetLauncherDir 3) { return $true }
+    } catch {}
+
     return ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0)
 }
 
@@ -229,8 +263,8 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
 
     $vbsLines = @(
         'Option Explicit',
-        'Dim fso, shell, launcherDir, exeFile, manifestFile, stateFile, stopFile, launcherJs',
-        'Dim runOnce, i, exePath, appDir, asarPath, verifiedSig, curSig, needsHeal, failCount, runCnt, rc, procEnv, cmd',
+        'Dim fso, shell, launcherDir, exeFile, manifestFile, stateFile, stopFile, lockFile, logFile, launcherJs',
+        'Dim lockStream, runOnce, i, exePath, appDir, asarPath, verifiedSig, curSig, needsHeal, loggedChange, failCount, runCnt, rc, procEnv, cmd, backoffMs',
         '',
         'Set fso = CreateObject("Scripting.FileSystemObject")',
         'Set shell = CreateObject("WScript.Shell")',
@@ -239,6 +273,8 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         'manifestFile = fso.BuildPath(launcherDir, "manifest.json")',
         'stateFile = fso.BuildPath(launcherDir, "guard_state.txt")',
         'stopFile = fso.BuildPath(launcherDir, "guard.stop")',
+        'lockFile = fso.BuildPath(launcherDir, "guard.lock")',
+        'logFile = fso.BuildPath(launcherDir, "launcher.log")',
         'launcherJs = fso.BuildPath(launcherDir, "agy_launcher.js")',
         '',
         'runOnce = False',
@@ -246,39 +282,70 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '  If LCase(WScript.Arguments(i)) = "--once" Then runOnce = True',
         'Next',
         '',
+        'Set lockStream = Nothing',
         'If Not runOnce Then',
-        '  If CountOtherGuards(WScript.ScriptFullName) > 0 Then WScript.Quit 0',
+        '  On Error Resume Next',
+        '  Set lockStream = fso.OpenTextFile(lockFile, 2, True, 0)',
+        '  If Err.Number <> 0 Or lockStream Is Nothing Then',
+        '    Err.Clear',
+        '    WScript.Quit 0',
+        '  End If',
+        '  lockStream.WriteLine CStr(Now)',
+        '  On Error GoTo 0',
         'End If',
         '',
-        'If ShouldStopNow() Then WScript.Quit 0',
+        'If ShouldStopNow() Then',
+        '  ReleaseLock',
+        '  WScript.Quit 0',
+        'End If',
         'exePath = ResolveExe()',
-        'If exePath = "" Then WScript.Quit 1',
+        'If exePath = "" Then',
+        '  If Not runOnce Then LogGuard "GUARD_STOP reason=exe_not_found"',
+        '  ReleaseLock',
+        '  WScript.Quit 1',
+        'End If',
         'appDir = fso.GetParentFolderName(exePath)',
         'asarPath = fso.BuildPath(fso.BuildPath(appDir, "resources"), "app.asar")',
         'verifiedSig = TrimText(ReadTextFile(stateFile, False))',
         'needsHeal = False',
+        'loggedChange = False',
         'failCount = 0',
         '',
+        'If Not runOnce Then LogGuard "GUARD_START exe=" & exePath',
+        '',
         'Do',
-        '  If ShouldStopNow() Then Exit Do',
+        '  If ShouldStopNow() Then',
+        '    If Not runOnce Then LogGuard "GUARD_STOP"',
+        '    Exit Do',
+        '  End If',
         '  If exePath = "" Or Not fso.FileExists(exePath) Then exePath = ResolveExe()',
         '  If exePath <> "" Then',
         '    appDir = fso.GetParentFolderName(exePath)',
         '    asarPath = fso.BuildPath(fso.BuildPath(appDir, "resources"), "app.asar")',
         '  End If',
         '  curSig = GetFileSig(asarPath)',
-        '  If curSig <> "" And curSig <> verifiedSig Then needsHeal = True',
+        '  If curSig <> "" And curSig <> verifiedSig Then',
+        '    If (Not needsHeal) Or (Not loggedChange) Then',
+        '      needsHeal = True',
+        '      loggedChange = True',
+        '      If Not runOnce Then LogGuard "GUARD_DETECTED_CHANGE curSig=" & curSig & " verifiedSig=" & verifiedSig',
+        '    End If',
+        '  End If',
         '',
         '  If needsHeal And fso.FileExists(exePath) And fso.FileExists(launcherJs) Then',
         '    runCnt = CountRunningAntigravity(exePath)',
         '    If runCnt > 0 Then',
-        '      If runOnce Then WScript.Quit 0',
-        '      WScript.Sleep 800',
-        '    Else',
+        '      If runOnce Then',
+        '        ReleaseLock',
+        '        WScript.Quit 0',
+        '      End If',
         '      WScript.Sleep 250',
+        '    Else',
+        '      WScript.Sleep 100',
         '      Set procEnv = shell.Environment("PROCESS")',
         '      procEnv("ELECTRON_RUN_AS_NODE") = "1"',
         '      cmd = QuoteWinArg(exePath) & " " & QuoteWinArg(launcherJs) & " --heal-only --manifest " & QuoteWinArg(manifestFile)',
+        '      If Not runOnce Then LogGuard "GUARD_HEAL_TRIGGERED"',
         '      On Error Resume Next',
         '      rc = shell.Run(cmd, 0, True)',
         '      If Err.Number <> 0 Then rc = 1',
@@ -288,23 +355,103 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '        verifiedSig = GetFileSig(asarPath)',
         '        If verifiedSig <> "" Then WriteTextAscii stateFile, verifiedSig',
         '        needsHeal = False',
+        '        loggedChange = False',
         '        failCount = 0',
-        '        If runOnce Then WScript.Quit 0',
+        '        If Not runOnce Then LogGuard "GUARD_HEAL_OK sig=" & verifiedSig',
+        '        If runOnce Then',
+        '          ReleaseLock',
+        '          WScript.Quit 0',
+        '        End If',
         '        WScript.Sleep 5000',
         '      Else',
         '        failCount = failCount + 1',
-        '        If runOnce Then WScript.Quit rc',
-        '        Dim backoffMs',
-        '        backoffMs = 1500 * failCount',
-        '        If backoffMs > 15000 Then backoffMs = 15000',
+        '        If (Not runOnce) And (failCount = 1 Or (failCount Mod 5 = 0)) Then',
+        '          LogGuard "GUARD_HEAL_RETRY rc=" & CStr(rc) & " failCount=" & CStr(failCount)',
+        '        End If',
+        '        If runOnce Then',
+        '          ReleaseLock',
+        '          WScript.Quit rc',
+        '        End If',
+        '        backoffMs = 400 * failCount',
+        '        If backoffMs > 10000 Then backoffMs = 10000',
         '        WScript.Sleep backoffMs',
         '      End If',
         '    End If',
         '  Else',
-        '    If runOnce Then WScript.Quit 0',
+        '    If runOnce Then',
+        '      ReleaseLock',
+        '      WScript.Quit 0',
+        '    End If',
         '    WScript.Sleep 5000',
         '  End If',
         'Loop',
+        '',
+        'ReleaseLock',
+        'WScript.Quit 0',
+        '',
+        'Sub ReleaseLock()',
+        '  On Error Resume Next',
+        '  If Not lockStream Is Nothing Then',
+        '    lockStream.Close',
+        '    Set lockStream = Nothing',
+        '  End If',
+        '  If Not runOnce And fso.FileExists(lockFile) Then',
+        '    fso.DeleteFile lockFile, True',
+        '  End If',
+        '  On Error GoTo 0',
+        'End Sub',
+        '',
+        'Function Pad2(n)',
+        '  If n < 10 Then Pad2 = "0" & CStr(n) Else Pad2 = CStr(n)',
+        'End Function',
+        '',
+        'Function FormatTimestamp(dt)',
+        '  FormatTimestamp = CStr(Year(dt)) & "-" & Pad2(Month(dt)) & "-" & Pad2(Day(dt)) & " " & Pad2(Hour(dt)) & ":" & Pad2(Minute(dt)) & ":" & Pad2(Second(dt))',
+        'End Function',
+        '',
+        'Function ToSafeAscii(s)',
+        '  Dim idx, res, ch, code',
+        '  res = ""',
+        '  For idx = 1 To Len(s)',
+        '    ch = Mid(s, idx, 1)',
+        '    code = AscW(ch)',
+        '    If code >= 32 And code <= 126 Then',
+        '      res = res & ch',
+        '    Else',
+        '      res = res & "?"',
+        '    End If',
+        '  Next',
+        '  ToSafeAscii = res',
+        'End Function',
+        '',
+        'Sub LogGuard(msg)',
+        '  On Error Resume Next',
+        '  Dim fl, f, tsLine, rotated',
+        '  tsLine = "[" & FormatTimestamp(Now) & "] [guard] " & ToSafeAscii(msg)',
+        '  rotated = False',
+        '  If fso.FileExists(logFile) Then',
+        '    Set fl = fso.GetFile(logFile)',
+        '    If Err.Number = 0 And Not fl Is Nothing Then',
+        '      If fl.Size > 65536 Then rotated = True',
+        '    End If',
+        '    Err.Clear',
+        '  End If',
+        '  If rotated Then',
+        '    Set f = fso.OpenTextFile(logFile, 2, True, 0)',
+        '    If Err.Number = 0 And Not f Is Nothing Then',
+        '      f.WriteLine "[" & FormatTimestamp(Now) & "] [guard] LOG_ROTATED"',
+        '      f.WriteLine tsLine',
+        '      f.Close',
+        '    End If',
+        '  Else',
+        '    Set f = fso.OpenTextFile(logFile, 8, True, 0)',
+        '    If Err.Number = 0 And Not f Is Nothing Then',
+        '      f.WriteLine tsLine',
+        '      f.Close',
+        '    End If',
+        '  End If',
+        '  On Error GoTo 0',
+        'End Sub',
         '',
         'Function ResolveExe()',
         '  Dim p',
@@ -393,30 +540,9 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '  On Error GoTo 0',
         'End Function',
         '',
-        'Function CountOtherGuards(scriptPath)',
-        '  On Error Resume Next',
-        '  Dim wmi, col, p, matches, lowPath, cmd',
-        '  matches = 0',
-        '  lowPath = LCase(scriptPath)',
-        '  Set wmi = GetObject("winmgmts:\\.\root\cimv2")',
-        '  If Err.Number <> 0 Then',
-        '    CountOtherGuards = 0',
-        '    Exit Function',
-        '  End If',
-        '  Set col = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name=''wscript.exe''")',
-        '  For Each p In col',
-        '    If Not IsNull(p.CommandLine) Then',
-        '      cmd = LCase(CStr(p.CommandLine))',
-        '      If InStr(1, cmd, lowPath, 1) > 0 Then matches = matches + 1',
-        '    End If',
-        '  Next',
-        '  If matches > 1 Then CountOtherGuards = matches - 1 Else CountOtherGuards = 0',
-        '  On Error GoTo 0',
-        'End Function',
-        '',
         'Function CountRunningAntigravity(targetExe)',
         '  On Error Resume Next',
-        '  Dim wmi, col, p, cnt, lowTarget, lowPath',
+        '  Dim wmi, col, p, cnt, lowTarget, lowPath, lowCmd',
         '  cnt = 0',
         '  lowTarget = LCase(targetExe)',
         '  Set wmi = GetObject("winmgmts:\\.\root\cimv2")',
@@ -424,15 +550,19 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '    CountRunningAntigravity = 1',
         '    Exit Function',
         '  End If',
-        '  Set col = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name=''Antigravity.exe''")',
+        '  Set col = wmi.ExecQuery("SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name=''Antigravity.exe''")',
         '  If Err.Number <> 0 Then',
         '    CountRunningAntigravity = 1',
         '    Exit Function',
         '  End If',
         '  For Each p In col',
         '    lowPath = ""',
+        '    lowCmd = ""',
         '    If Not IsNull(p.ExecutablePath) Then lowPath = LCase(CStr(p.ExecutablePath))',
-        '    If lowPath = "" Or lowPath = lowTarget Then cnt = cnt + 1',
+        '    If Not IsNull(p.CommandLine) Then lowCmd = LCase(CStr(p.CommandLine))',
+        '    If InStr(1, lowCmd, "agy_launcher.js", 1) = 0 And InStr(1, lowCmd, "sidecar_sdk", 1) = 0 Then',
+        '      If lowPath = "" Or lowPath = lowTarget Then cnt = cnt + 1',
+        '    End If',
         '  Next',
         '  CountRunningAntigravity = cnt',
         '  On Error GoTo 0',
@@ -443,7 +573,7 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '    QuoteWinArg = """"""',
         '    Exit Function',
         '  End If',
-        '  Dim needQuote, i, ch, bsCount, res',
+        '  Dim needQuote, idx, ch, bsCount, res',
         '  needQuote = (InStr(s, " ") > 0) Or (InStr(s, vbTab) > 0) Or (InStr(s, """") > 0)',
         '  If Not needQuote Then',
         '    QuoteWinArg = s',
@@ -451,8 +581,8 @@ function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs,
         '  End If',
         '  res = """"',
         '  bsCount = 0',
-        '  For i = 1 To Len(s)',
-        '    ch = Mid(s, i, 1)',
+        '  For idx = 1 To Len(s)',
+        '    ch = Mid(s, idx, 1)',
         '    If ch = "\" Then',
         '      bsCount = bsCount + 1',
         '    ElseIf ch = """" Then',
@@ -525,6 +655,61 @@ function Test-StartupRegistered([string]$TargetLauncherDir) {
     }
 }
 
+function Test-ScheduledTaskRegistered([string]$TargetLauncherDir) {
+    try {
+        if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return $false }
+        $task = Get-ScheduledTask -TaskName $TASK_NAME -ErrorAction SilentlyContinue
+        if ($null -eq $task) { return $false }
+        $guardVbs = (Join-Path $TargetLauncherDir "guard.vbs").ToLowerInvariant()
+        foreach ($act in @($task.Actions)) {
+            $args = [string]$act.Arguments
+            if ($args -and $args.ToLowerInvariant().Contains($guardVbs)) {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Register-GuardScheduledTask([string]$TargetLauncherDir) {
+    try {
+        if (-not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) { return $false }
+        $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+        $guardVbs = Join-Path $TargetLauncherDir "guard.vbs"
+        if (-not ((Test-Path -LiteralPath $wscriptExe) -and (Test-Path -LiteralPath $guardVbs))) { return $false }
+
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $action = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //NoLogo `"$guardVbs`""
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden
+        $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+
+        try {
+            $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+            Register-ScheduledTask -TaskName $TASK_NAME -Action $action -Trigger @($tLogon, $tRepeat) -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            return (Test-ScheduledTaskRegistered $TargetLauncherDir)
+        } catch {
+            $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+            Register-ScheduledTask -TaskName $TASK_NAME -Action $action -Trigger @($tLogon, $tRepeat) -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            return (Test-ScheduledTaskRegistered $TargetLauncherDir)
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Unregister-GuardScheduledTask {
+    try {
+        if (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+            return ($null -eq (Get-ScheduledTask -TaskName $TASK_NAME -ErrorAction SilentlyContinue))
+        }
+    } catch {}
+    return $true
+}
+
 $homeDir = Get-UserHome
 $resolvedLauncherDir = if ($LauncherDir) { $LauncherDir } else { Join-Path $homeDir ".gemini\config\agy-launcher" }
 $manifestPath = Join-Path $resolvedLauncherDir "manifest.json"
@@ -549,6 +734,7 @@ if ($Action -eq "status") {
         guardRunning = ($pids.Count -gt 0)
         guardPids = $pids
         startupRegistered = (Test-StartupRegistered $resolvedLauncherDir)
+        scheduledTaskRegistered = (Test-ScheduledTaskRegistered $resolvedLauncherDir)
         lastVerifiedSig = $lastSig
         legacyShortcutsPendingRestore = @($manifest.shortcuts.Keys | ForEach-Object { $manifest.shortcuts[$_].path })
     }
@@ -577,15 +763,19 @@ if ($Action -eq "unregister") {
     $legacyRes = Restore-LegacyShortcuts $manifest $resolvedLauncherDir
     $guardStopped = $false
     $startupRemoved = $false
+    $taskRemoved = $false
 
     if ($manifest.plugins.Count -eq 0) {
         $stopped = @(Stop-GuardProcess $resolvedLauncherDir)
         $guardStopped = ($stopped.Count -gt 0) -or ((Get-GuardProcessPids $resolvedLauncherDir).Count -eq 0)
-        if (-not $SkipStartup -and (Test-Path -LiteralPath $RUN_REG_PATH)) {
-            try {
-                Remove-ItemProperty -LiteralPath $RUN_REG_PATH -Name $RUN_VALUE_NAME -ErrorAction SilentlyContinue
-                $startupRemoved = -not (Test-StartupRegistered $resolvedLauncherDir)
-            } catch {}
+        if (-not $SkipStartup) {
+            if (Test-Path -LiteralPath $RUN_REG_PATH) {
+                try {
+                    Remove-ItemProperty -LiteralPath $RUN_REG_PATH -Name $RUN_VALUE_NAME -ErrorAction SilentlyContinue
+                    $startupRemoved = -not (Test-StartupRegistered $resolvedLauncherDir)
+                } catch {}
+            }
+            $taskRemoved = Unregister-GuardScheduledTask
         }
         $stateFile = Join-Path $resolvedLauncherDir "guard_state.txt"
         if (Test-Path -LiteralPath $stateFile) {
@@ -600,6 +790,7 @@ if ($Action -eq "unregister") {
         remainingPlugins = @($manifest.plugins.Keys)
         guardStopped = $guardStopped
         startupRemoved = $startupRemoved
+        scheduledTaskRemoved = $taskRemoved
         restoredShortcuts = $legacyRes.restored
     } | ConvertTo-Json -Depth 6)
     exit 0
@@ -625,6 +816,7 @@ if ($Action -eq "register") {
     }
     Save-Manifest $manifestPath $manifest
 
+    $taskRegistered = $false
     if (-not $SkipStartup) {
         if (-not (Test-Path -LiteralPath $RUN_REG_PATH)) {
             New-Item -Path $RUN_REG_PATH -Force | Out-Null
@@ -632,6 +824,9 @@ if ($Action -eq "register") {
         $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
         $guardVbsPath = Join-Path $resolvedLauncherDir "guard.vbs"
         Set-ItemProperty -LiteralPath $RUN_REG_PATH -Name $RUN_VALUE_NAME -Value "`"$wscriptExe`" //B //NoLogo `"$guardVbsPath`""
+        $taskRegistered = Register-GuardScheduledTask $resolvedLauncherDir
+    } else {
+        $taskRegistered = Test-ScheduledTaskRegistered $resolvedLauncherDir
     }
 
     [void](Stop-GuardProcess $resolvedLauncherDir)
@@ -647,6 +842,7 @@ if ($Action -eq "register") {
         mode = "guard"
         plugins = @($manifest.plugins.Keys)
         startupRegistered = (Test-StartupRegistered $resolvedLauncherDir)
+        scheduledTaskRegistered = $taskRegistered
         guardRunning = $guardRunning
         restoredLegacyShortcuts = $legacyRes.restored
     } | ConvertTo-Json -Depth 6)
