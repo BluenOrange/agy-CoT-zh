@@ -2,7 +2,7 @@
   "name": "agy-cot-zh",
   "displayName": "AGY 思考过程翻译 (COT-ZH)",
   "description": "在 Antigravity 桌面端思考过程（Thought / Thinking）折叠块展开时自动、非破坏性地翻译为中文，保留代码块与技术术语，支持「查看原文 / 查看译文」一键切换、双层会话缓存及自定义 OpenAI / Ollama 引擎。",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "BluenOrange",

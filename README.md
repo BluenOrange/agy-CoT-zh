@@ -140,9 +140,9 @@ $tmp = Join-Path $env:TEMP "agy-CoT-zh-install"; if (Test-Path $tmp) { Remove-It
 5. **多插件无损共存 & 升级校验**
    - `asar_patcher.js` 在重新打包 `app.asar` 前会校验偏移连续性与 SHA-256 块完整性，使用 `/* === BEGIN AGY_COT_ZH_MAIN === */` 与 `/* === BEGIN AGY_COT_ZH_PRELOAD === */` 区块标记，完整保留 `agy-meme`、`agy-conv-stats` 等其他客户端补丁。
 
-6. **更新后无感自动续命（v1.1.0 轻量启动器，默认启用）**
-   - 与 `agy-meme`、`agy-conv-stats` 共享零常驻启动器（`~/.gemini/config/agy-launcher/`）：仅替换桌面 / 开始菜单快捷方式目标，**零后台常驻进程、无黑框闪烁**，完整保留原始启动参数（如 `--remote-debugging-port=0`）与图标。
-   - 每次通过快捷方式打开 Antigravity 前仅花毫秒级检查 `app.asar` 标记；若发现 AGY 刚自动更新洗掉了补丁，会在主程序锁定文件前自动重打已注册补丁再拉起客户端（不希望接管快捷方式可传入 `-NoLauncher`）。
+6. **更新后无感自动续命（v1.2.0 解锁瞬间自动补丁守护，默认启用）**
+   - 与 `agy-meme`、`agy-conv-stats` 共享极轻量原生 `guard.vbs` 守护（`wscript.exe` 无黑窗、~3MB 内存、**不改任何 `.lnk` 快捷方式**，开机随用户登录静默自启 `HKCU\...\Run\AGYAutoHealGuard`）。
+   - 平时每 5 秒仅 `stat` 比对一次 `app.asar` 大小与修改时间（零读写、不占文件锁）；彻底无视 NSIS 安装器重写快捷方式以及 DeskBox / 任务栏固定等任意启动方式——只要 AGY 更新过 `app.asar`，一旦你关闭 Antigravity 释放文件锁，0.3 秒内自动重打全部已注册补丁（不希望启用守护可传入 `-NoLauncher`）。
 
 ---
 
@@ -158,7 +158,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\agy-cot-zh\apply_patch.ps1" -AutoRestart
 ```
 
-### 精准卸载客户端补丁（不影响 `agy-meme` / `agy-conv-stats`，并自动还原快捷方式）
+### 精准卸载客户端补丁（不影响 `agy-meme` / `agy-conv-stats`，无剩余插件时自动停止守护与开机启动）
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\agy-cot-zh\uninstall_patch.ps1" -AutoRestart
 ```
@@ -183,15 +183,18 @@ agy-CoT-zh/ (安装后目录名为 agy-cot-zh)
 ├── asar_patcher.js         # 兼容多插件共存的 app.asar 精准读写与 SHA-256 校验器
 ├── install.ps1             # 安装插件到 %USERPROFILE%\.gemini\config\plugins\agy-cot-zh
 ├── apply_patch.ps1         # 注入 / 校验 (-Verify) / 升级重打补丁 (-AutoRestart, -NoLauncher, -AppDir)
-├── uninstall_patch.ps1     # 精准剥离补丁，并自动取消/还原自愈启动器快捷方式
-├── agy_launcher.js         # 更新后无感自动补丁续命核心逻辑 (v1.1.0 新增)
-├── launcher_setup.ps1      # 轻量级零常驻快捷方式接管/还原管理器 (v1.1.0 新增)
+├── uninstall_patch.ps1     # 精准剥离补丁，并自动注销/清理自愈守护
+├── agy_launcher.js         # 更新后无感自动补丁续命核心逻辑 (`--heal-only`)
+├── launcher_setup.ps1      # 非侵入更新自愈守护 (`guard.vbs` + 开机自启) 管理器
 └── skills/
     └── cot-zh/
         └── SKILL.md        # Antigravity 内置维护技能文档
 ```
 
 ## 📝 更新日志 (Changelog)
+
+### v1.2.0
+- 🛡️ **彻底摆脱快捷方式依赖：升级为「解锁瞬间自动补丁」守护**：改为原生隐藏 `guard.vbs`（`wscript.exe` 无终端窗、`HKCU\...\Run` 用户级自启），**不再篡改任何 `.lnk` 快捷方式**，彻底解决 NSIS 更新覆写快捷方式与第三方启动器（如 DeskBox）不触发自愈的问题；自动还原遗留的 v1.1.0 快捷方式钩子，全部卸载时自动停止守护并清理开机启动项。
 
 ### v1.1.0
 - 🛡️ **轻量启动器更新自动续命**：新增 `agy_launcher.js` 与 `launcher_setup.ps1`，与 `agy-meme` / `agy-conv-stats` 共享零常驻启动器；AGY 自动更新后下次从快捷方式打开即毫秒级自动重打补丁（保留原始参数与图标，无终端闪屏）。

@@ -81,10 +81,10 @@ Write-Host "✅ 插件文件已安装到: $TargetDir" -ForegroundColor Green
 $running = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host "⚠️ 检测到 Antigravity 正在运行（会锁定 resources\app.asar）。" -ForegroundColor Yellow
-    Write-Host "👉 请在外部 PowerShell 窗口中执行以下一键注入并重启命令（同时自动启用更新自愈启动器）：" -ForegroundColor Yellow
+    Write-Host "👉 请在外部 PowerShell 窗口中执行以下一键注入并重启命令（同时自动启用更新自愈守护，不改快捷方式）：" -ForegroundColor Yellow
     Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$TargetDir\apply_patch.ps1`" -AutoRestart" -ForegroundColor White
 } else {
-    Write-Host "👉 下一步请执行客户端补丁注入（默认同时启用更新自愈启动器，更新免重打）：" -ForegroundColor Yellow
+    Write-Host "👉 下一步请执行客户端补丁注入（默认同时启用更新自愈守护，更新免重打）：" -ForegroundColor Yellow
     Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$TargetDir\apply_patch.ps1`"" -ForegroundColor White
 }
 Write-Host "==========================================" -ForegroundColor Cyan

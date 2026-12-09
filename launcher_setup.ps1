@@ -1,16 +1,20 @@
-﻿# AGY Shared Auto-Heal Shortcut Launcher Setup (零常驻更新自愈启动器)
+﻿# AGY Shared Non-Invasive Auto-Heal Guard Setup (解锁瞬间自动补丁守护，不改任何快捷方式)
 param(
-    [ValidateSet("register", "unregister", "status", "restore-shortcuts")]
+    [ValidateSet("register", "unregister", "status", "stop-guard", "restore-shortcuts")]
     [string]$Action = "status",
     [string]$PluginId,
     [string]$PluginDir,
     [string]$AppDir,
     [string]$LauncherDir,
-    [string[]]$ShortcutRoots
+    [switch]$SkipStartup,
+    [switch]$NoStartGuard
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "Stop"
+
+$RUN_REG_PATH = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$RUN_VALUE_NAME = "AGYAutoHealGuard"
 
 function Get-UserHome {
     if ($env:USERPROFILE) { return $env:USERPROFILE }
@@ -120,35 +124,6 @@ function Get-PluginDescriptor([string]$Id, [string]$ExplicitDir) {
     }
 }
 
-function Get-DefaultShortcutRoots {
-    $roots = @()
-    $d1 = [Environment]::GetFolderPath('Desktop')
-    $d2 = [Environment]::GetFolderPath('CommonDesktopDirectory')
-    if ($d1) { $roots += $d1 }
-    if ($d2) { $roots += $d2 }
-    if ($env:APPDATA) {
-        $roots += (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs")
-        $roots += (Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
-    }
-    if ($env:ProgramData) {
-        $roots += (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
-    }
-    return ($roots | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
-}
-
-function Get-ShortcutId([string]$FullPath) {
-    $base = ([System.IO.Path]::GetFileNameWithoutExtension($FullPath).ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
-    if (-not $base) { $base = "antigravity" }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($FullPath.ToLowerInvariant())
-        $hex = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').Substring(0, 8).ToLowerInvariant()
-        return "$base-$hex"
-    } finally {
-        $sha.Dispose()
-    }
-}
-
 function Read-Manifest([string]$ManifestPath) {
     if (Test-Path -LiteralPath $ManifestPath) {
         try {
@@ -164,7 +139,8 @@ function Read-Manifest([string]$ManifestPath) {
         } catch {}
     }
     return [ordered]@{
-        schemaVersion = 1
+        schemaVersion = 2
+        mode = "guard"
         appDir = ""
         plugins = [ordered]@{}
         shortcuts = [ordered]@{}
@@ -172,12 +148,68 @@ function Read-Manifest([string]$ManifestPath) {
 }
 
 function Save-Manifest([string]$ManifestPath, $Manifest) {
+    $dir = Split-Path -Parent $ManifestPath
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $Manifest["schemaVersion"] = 2
+    $Manifest["mode"] = "guard"
     $json = $Manifest | ConvertTo-Json -Depth 10
     [System.IO.File]::WriteAllText($ManifestPath, $json, $utf8NoBom)
 }
 
-function Write-LauncherShim([string]$TargetLauncherDir, [string]$SourceLauncherJs, [string]$ExePath) {
+function Get-GuardProcessPids([string]$TargetLauncherDir) {
+    $guardVbsPath = (Join-Path $TargetLauncherDir "guard.vbs").ToLowerInvariant()
+    $pids = @()
+    try {
+        Get-CimInstance Win32_Process -Filter "Name='wscript.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+            $cmd = [string]$_.CommandLine
+            if ($cmd -and $cmd.ToLowerInvariant().Contains($guardVbsPath)) {
+                $pids += [int]$_.ProcessId
+            }
+        }
+    } catch {}
+    return $pids
+}
+
+function Stop-GuardProcess([string]$TargetLauncherDir) {
+    $stopFile = Join-Path $TargetLauncherDir "guard.stop"
+    $pids = Get-GuardProcessPids $TargetLauncherDir
+    if ($pids.Count -gt 0) {
+        try {
+            [System.IO.File]::WriteAllText($stopFile, "stop", [System.Text.Encoding]::ASCII)
+        } catch {}
+        foreach ($procId in $pids) {
+            try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        $deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-GuardProcessPids $TargetLauncherDir).Count -eq 0) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    if (Test-Path -LiteralPath $stopFile) {
+        Remove-Item -LiteralPath $stopFile -Force -ErrorAction SilentlyContinue
+    }
+    return $pids
+}
+
+function Start-GuardProcess([string]$TargetLauncherDir) {
+    $guardVbs = Join-Path $TargetLauncherDir "guard.vbs"
+    $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+    if ((Test-Path -LiteralPath $guardVbs) -and (Test-Path -LiteralPath $wscriptExe)) {
+        Start-Process -FilePath $wscriptExe -ArgumentList "//B //NoLogo `"$guardVbs`"" -WindowStyle Hidden | Out-Null
+        $deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0) { return $true }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    return ((Get-GuardProcessPids $TargetLauncherDir).Count -gt 0)
+}
+
+function Write-GuardFiles([string]$TargetLauncherDir, [string]$SourceLauncherJs, [string]$ExePath) {
     if (-not (Test-Path -LiteralPath $TargetLauncherDir)) {
         New-Item -ItemType Directory -Path $TargetLauncherDir -Force | Out-Null
     }
@@ -190,54 +222,221 @@ function Write-LauncherShim([string]$TargetLauncherDir, [string]$SourceLauncherJ
         [System.IO.File]::WriteAllText((Join-Path $TargetLauncherDir "exe_path.txt"), $ExePath, [System.Text.Encoding]::Unicode)
     }
 
+    $obsoleteVbs = Join-Path $TargetLauncherDir "launch.vbs"
+    if (Test-Path -LiteralPath $obsoleteVbs) {
+        Remove-Item -LiteralPath $obsoleteVbs -Force -ErrorAction SilentlyContinue
+    }
+
     $vbsLines = @(
         'Option Explicit',
-        'Dim fso, shell, launcherDir, exeFile, exePath, launcherJs, f, cmd, i, procEnv, rc, afterSep, a',
+        'Dim fso, shell, launcherDir, exeFile, manifestFile, stateFile, stopFile, launcherJs',
+        'Dim runOnce, i, exePath, appDir, asarPath, verifiedSig, curSig, needsHeal, failCount, runCnt, rc, procEnv, cmd',
+        '',
         'Set fso = CreateObject("Scripting.FileSystemObject")',
         'Set shell = CreateObject("WScript.Shell")',
         'launcherDir = fso.GetParentFolderName(WScript.ScriptFullName)',
         'exeFile = fso.BuildPath(launcherDir, "exe_path.txt")',
+        'manifestFile = fso.BuildPath(launcherDir, "manifest.json")',
+        'stateFile = fso.BuildPath(launcherDir, "guard_state.txt")',
+        'stopFile = fso.BuildPath(launcherDir, "guard.stop")',
         'launcherJs = fso.BuildPath(launcherDir, "agy_launcher.js")',
-        'exePath = ""',
-        'If fso.FileExists(exeFile) Then',
+        '',
+        'runOnce = False',
+        'For i = 0 To WScript.Arguments.Count - 1',
+        '  If LCase(WScript.Arguments(i)) = "--once" Then runOnce = True',
+        'Next',
+        '',
+        'If Not runOnce Then',
+        '  If CountOtherGuards(WScript.ScriptFullName) > 0 Then WScript.Quit 0',
+        'End If',
+        '',
+        'If ShouldStopNow() Then WScript.Quit 0',
+        'exePath = ResolveExe()',
+        'If exePath = "" Then WScript.Quit 1',
+        'appDir = fso.GetParentFolderName(exePath)',
+        'asarPath = fso.BuildPath(fso.BuildPath(appDir, "resources"), "app.asar")',
+        'verifiedSig = TrimText(ReadTextFile(stateFile, False))',
+        'needsHeal = False',
+        'failCount = 0',
+        '',
+        'Do',
+        '  If ShouldStopNow() Then Exit Do',
+        '  If exePath = "" Or Not fso.FileExists(exePath) Then exePath = ResolveExe()',
+        '  If exePath <> "" Then',
+        '    appDir = fso.GetParentFolderName(exePath)',
+        '    asarPath = fso.BuildPath(fso.BuildPath(appDir, "resources"), "app.asar")',
+        '  End If',
+        '  curSig = GetFileSig(asarPath)',
+        '  If curSig <> "" And curSig <> verifiedSig Then needsHeal = True',
+        '',
+        '  If needsHeal And fso.FileExists(exePath) And fso.FileExists(launcherJs) Then',
+        '    runCnt = CountRunningAntigravity(exePath)',
+        '    If runCnt > 0 Then',
+        '      If runOnce Then WScript.Quit 0',
+        '      WScript.Sleep 800',
+        '    Else',
+        '      WScript.Sleep 250',
+        '      Set procEnv = shell.Environment("PROCESS")',
+        '      procEnv("ELECTRON_RUN_AS_NODE") = "1"',
+        '      cmd = QuoteWinArg(exePath) & " " & QuoteWinArg(launcherJs) & " --heal-only --manifest " & QuoteWinArg(manifestFile)',
+        '      On Error Resume Next',
+        '      rc = shell.Run(cmd, 0, True)',
+        '      If Err.Number <> 0 Then rc = 1',
+        '      procEnv.Remove "ELECTRON_RUN_AS_NODE"',
+        '      On Error GoTo 0',
+        '      If rc = 0 Then',
+        '        verifiedSig = GetFileSig(asarPath)',
+        '        If verifiedSig <> "" Then WriteTextAscii stateFile, verifiedSig',
+        '        needsHeal = False',
+        '        failCount = 0',
+        '        If runOnce Then WScript.Quit 0',
+        '        WScript.Sleep 5000',
+        '      Else',
+        '        failCount = failCount + 1',
+        '        If runOnce Then WScript.Quit rc',
+        '        Dim backoffMs',
+        '        backoffMs = 1500 * failCount',
+        '        If backoffMs > 15000 Then backoffMs = 15000',
+        '        WScript.Sleep backoffMs',
+        '      End If',
+        '    End If',
+        '  Else',
+        '    If runOnce Then WScript.Quit 0',
+        '    WScript.Sleep 5000',
+        '  End If',
+        'Loop',
+        '',
+        'Function ResolveExe()',
+        '  Dim p',
+        '  p = TrimText(ReadTextFile(exeFile, True))',
+        '  If p <> "" And fso.FileExists(p) Then',
+        '    ResolveExe = p',
+        '    Exit Function',
+        '  End If',
+        '  p = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe")',
+        '  If fso.FileExists(p) Then',
+        '    ResolveExe = p',
+        '    Exit Function',
+        '  End If',
+        '  ResolveExe = ""',
+        'End Function',
+        '',
+        'Function ShouldStopNow()',
+        '  If fso.FileExists(stopFile) Then',
+        '    On Error Resume Next',
+        '    fso.DeleteFile stopFile, True',
+        '    On Error GoTo 0',
+        '    ShouldStopNow = True',
+        '    Exit Function',
+        '  End If',
+        '  If Not fso.FileExists(manifestFile) Then',
+        '    ShouldStopNow = True',
+        '    Exit Function',
+        '  End If',
+        '  Dim mTxt',
+        '  mTxt = ReadTextFile(manifestFile, False)',
+        '  If InStr(1, mTxt, """patcher""", 1) = 0 Then',
+        '    ShouldStopNow = True',
+        '    Exit Function',
+        '  End If',
+        '  ShouldStopNow = False',
+        'End Function',
+        '',
+        'Function ReadTextFile(path, isUnicode)',
         '  On Error Resume Next',
-        '  Set f = fso.OpenTextFile(exeFile, 1, False, -1)',
+        '  If Not fso.FileExists(path) Then',
+        '    ReadTextFile = ""',
+        '    Exit Function',
+        '  End If',
+        '  Dim f, fmt',
+        '  If isUnicode Then fmt = -1 Else fmt = 0',
+        '  Set f = fso.OpenTextFile(path, 1, False, fmt)',
         '  If Err.Number = 0 And Not f Is Nothing Then',
-        '    If Not f.AtEndOfStream Then exePath = Trim(f.ReadLine())',
+        '    If Not f.AtEndOfStream Then ReadTextFile = f.ReadAll() Else ReadTextFile = ""',
+        '    f.Close',
+        '  Else',
+        '    ReadTextFile = ""',
+        '  End If',
+        '  On Error GoTo 0',
+        'End Function',
+        '',
+        'Sub WriteTextAscii(path, content)',
+        '  On Error Resume Next',
+        '  Dim f',
+        '  Set f = fso.OpenTextFile(path, 2, True, 0)',
+        '  If Err.Number = 0 And Not f Is Nothing Then',
+        '    f.Write content',
         '    f.Close',
         '  End If',
         '  On Error GoTo 0',
-        'End If',
-        'If exePath = "" Or Not fso.FileExists(exePath) Then',
-        '  exePath = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe")',
-        'End If',
-        'If Not fso.FileExists(exePath) Then WScript.Quit 1',
-        'Set procEnv = shell.Environment("PROCESS")',
-        'If fso.FileExists(launcherJs) Then',
-        '  cmd = QuoteWinArg(exePath) & " " & QuoteWinArg(launcherJs)',
-        '  For i = 0 To WScript.Arguments.Count - 1',
-        '    cmd = cmd & " " & QuoteWinArg(WScript.Arguments(i))',
-        '  Next',
-        '  procEnv("ELECTRON_RUN_AS_NODE") = "1"',
+        'End Sub',
+        '',
+        'Function TrimText(s)',
+        '  s = Replace(s, vbCr, "")',
+        '  s = Replace(s, vbLf, "")',
+        '  TrimText = Trim(s)',
+        'End Function',
+        '',
+        'Function GetFileSig(path)',
         '  On Error Resume Next',
-        '  rc = shell.Run(cmd, 0, False)',
-        '  If Err.Number = 0 Then WScript.Quit 0',
-        '  On Error GoTo 0',
-        'End If',
-        'On Error Resume Next',
-        'procEnv.Remove "ELECTRON_RUN_AS_NODE"',
-        'On Error GoTo 0',
-        'cmd = QuoteWinArg(exePath)',
-        'afterSep = False',
-        'For i = 0 To WScript.Arguments.Count - 1',
-        '  a = WScript.Arguments(i)',
-        '  If afterSep Then',
-        '    cmd = cmd & " " & QuoteWinArg(a)',
-        '  ElseIf a = "--" Then',
-        '    afterSep = True',
+        '  If Not fso.FileExists(path) Then',
+        '    GetFileSig = ""',
+        '    Exit Function',
         '  End If',
-        'Next',
-        'shell.Run cmd, 1, False',
+        '  Dim fl',
+        '  Set fl = fso.GetFile(path)',
+        '  If Err.Number <> 0 Then',
+        '    GetFileSig = ""',
+        '  Else',
+        '    GetFileSig = CStr(fl.Size) & "|" & CStr(fl.DateLastModified)',
+        '  End If',
+        '  On Error GoTo 0',
+        'End Function',
+        '',
+        'Function CountOtherGuards(scriptPath)',
+        '  On Error Resume Next',
+        '  Dim wmi, col, p, matches, lowPath, cmd',
+        '  matches = 0',
+        '  lowPath = LCase(scriptPath)',
+        '  Set wmi = GetObject("winmgmts:\\.\root\cimv2")',
+        '  If Err.Number <> 0 Then',
+        '    CountOtherGuards = 0',
+        '    Exit Function',
+        '  End If',
+        '  Set col = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name=''wscript.exe''")',
+        '  For Each p In col',
+        '    If Not IsNull(p.CommandLine) Then',
+        '      cmd = LCase(CStr(p.CommandLine))',
+        '      If InStr(1, cmd, lowPath, 1) > 0 Then matches = matches + 1',
+        '    End If',
+        '  Next',
+        '  If matches > 1 Then CountOtherGuards = matches - 1 Else CountOtherGuards = 0',
+        '  On Error GoTo 0',
+        'End Function',
+        '',
+        'Function CountRunningAntigravity(targetExe)',
+        '  On Error Resume Next',
+        '  Dim wmi, col, p, cnt, lowTarget, lowPath',
+        '  cnt = 0',
+        '  lowTarget = LCase(targetExe)',
+        '  Set wmi = GetObject("winmgmts:\\.\root\cimv2")',
+        '  If Err.Number <> 0 Then',
+        '    CountRunningAntigravity = 1',
+        '    Exit Function',
+        '  End If',
+        '  Set col = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name=''Antigravity.exe''")',
+        '  If Err.Number <> 0 Then',
+        '    CountRunningAntigravity = 1',
+        '    Exit Function',
+        '  End If',
+        '  For Each p In col',
+        '    lowPath = ""',
+        '    If Not IsNull(p.ExecutablePath) Then lowPath = LCase(CStr(p.ExecutablePath))',
+        '    If lowPath = "" Or lowPath = lowTarget Then cnt = cnt + 1',
+        '  Next',
+        '  CountRunningAntigravity = cnt',
+        '  On Error GoTo 0',
+        'End Function',
         '',
         'Function QuoteWinArg(s)',
         '  If s = "" Then',
@@ -272,10 +471,10 @@ function Write-LauncherShim([string]$TargetLauncherDir, [string]$SourceLauncherJ
         'End Function'
     )
     $vbsText = ($vbsLines -join "`r`n") + "`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $TargetLauncherDir "launch.vbs"), $vbsText, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $TargetLauncherDir "guard.vbs"), $vbsText, [System.Text.Encoding]::ASCII)
 }
 
-function Restore-SavedShortcuts($Manifest) {
+function Restore-LegacyShortcuts($Manifest, [string]$TargetLauncherDir) {
     $wsh = New-Object -ComObject WScript.Shell
     $restored = @()
     $skipped = @()
@@ -305,7 +504,25 @@ function Restore-SavedShortcuts($Manifest) {
             $skipped += ("{0}: {1}" -f $lnkPath, $_.Exception.Message)
         }
     }
+    $obsoleteVbs = Join-Path $TargetLauncherDir "launch.vbs"
+    if (Test-Path -LiteralPath $obsoleteVbs) {
+        Remove-Item -LiteralPath $obsoleteVbs -Force -ErrorAction SilentlyContinue
+    }
     return [ordered]@{ restored = $restored; skipped = $skipped }
+}
+
+function Test-StartupRegistered([string]$TargetLauncherDir) {
+    if (-not (Test-Path -LiteralPath $RUN_REG_PATH)) { return $false }
+    try {
+        $props = Get-ItemProperty -LiteralPath $RUN_REG_PATH -ErrorAction SilentlyContinue
+        if ($null -eq $props) { return $false }
+        $val = $props.PSObject.Properties[$RUN_VALUE_NAME]
+        if ($null -eq $val) { return $false }
+        $guardVbs = (Join-Path $TargetLauncherDir "guard.vbs").ToLowerInvariant()
+        return ([string]$val.Value).ToLowerInvariant().Contains($guardVbs)
+    } catch {
+        return $false
+    }
 }
 
 $homeDir = Get-UserHome
@@ -320,19 +537,33 @@ if (-not $resolvedAppDir -and $manifest.appDir) {
 $exePath = if ($resolvedAppDir) { Join-Path $resolvedAppDir "Antigravity.exe" } else { "" }
 
 if ($Action -eq "status") {
+    $pids = @(Get-GuardProcessPids $resolvedLauncherDir)
+    $stateFile = Join-Path $resolvedLauncherDir "guard_state.txt"
+    $lastSig = if (Test-Path -LiteralPath $stateFile) { ([System.IO.File]::ReadAllText($stateFile, [System.Text.Encoding]::ASCII)).Trim() } else { "" }
     $out = [ordered]@{
         launcherDir = $resolvedLauncherDir
         manifestExists = (Test-Path -LiteralPath $manifestPath)
+        mode = "guard"
         appDir = $manifest.appDir
         plugins = @($manifest.plugins.Keys)
-        shortcuts = @($manifest.shortcuts.Keys | ForEach-Object { $manifest.shortcuts[$_].path })
+        guardRunning = ($pids.Count -gt 0)
+        guardPids = $pids
+        startupRegistered = (Test-StartupRegistered $resolvedLauncherDir)
+        lastVerifiedSig = $lastSig
+        legacyShortcutsPendingRestore = @($manifest.shortcuts.Keys | ForEach-Object { $manifest.shortcuts[$_].path })
     }
     Write-Output ($out | ConvertTo-Json -Depth 6)
     exit 0
 }
 
+if ($Action -eq "stop-guard") {
+    $stopped = @(Stop-GuardProcess $resolvedLauncherDir)
+    Write-Output ([ordered]@{ action = "stop-guard"; stoppedPids = $stopped } | ConvertTo-Json -Depth 4)
+    exit 0
+}
+
 if ($Action -eq "restore-shortcuts") {
-    $res = Restore-SavedShortcuts $manifest
+    $res = Restore-LegacyShortcuts $manifest $resolvedLauncherDir
     if (Test-Path -LiteralPath $manifestPath) { Save-Manifest $manifestPath $manifest }
     Write-Output ([ordered]@{ action = "restore-shortcuts"; restored = $res.restored; skipped = $res.skipped } | ConvertTo-Json -Depth 6)
     exit 0
@@ -343,20 +574,33 @@ if ($Action -eq "unregister") {
     if ($manifest.plugins.Contains($PluginId)) {
         [void]$manifest.plugins.Remove($PluginId)
     }
-    $restored = @()
-    $skipped = @()
+    $legacyRes = Restore-LegacyShortcuts $manifest $resolvedLauncherDir
+    $guardStopped = $false
+    $startupRemoved = $false
+
     if ($manifest.plugins.Count -eq 0) {
-        $r = Restore-SavedShortcuts $manifest
-        $restored = $r.restored
-        $skipped = $r.skipped
+        $stopped = @(Stop-GuardProcess $resolvedLauncherDir)
+        $guardStopped = ($stopped.Count -gt 0) -or ((Get-GuardProcessPids $resolvedLauncherDir).Count -eq 0)
+        if (-not $SkipStartup -and (Test-Path -LiteralPath $RUN_REG_PATH)) {
+            try {
+                Remove-ItemProperty -LiteralPath $RUN_REG_PATH -Name $RUN_VALUE_NAME -ErrorAction SilentlyContinue
+                $startupRemoved = -not (Test-StartupRegistered $resolvedLauncherDir)
+            } catch {}
+        }
+        $stateFile = Join-Path $resolvedLauncherDir "guard_state.txt"
+        if (Test-Path -LiteralPath $stateFile) {
+            Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+        }
     }
+
     if (Test-Path -LiteralPath $manifestPath) { Save-Manifest $manifestPath $manifest }
     Write-Output ([ordered]@{
         action = "unregister"
         pluginId = $PluginId
         remainingPlugins = @($manifest.plugins.Keys)
-        restoredShortcuts = $restored
-        skippedShortcuts = $skipped
+        guardStopped = $guardStopped
+        startupRemoved = $startupRemoved
+        restoredShortcuts = $legacyRes.restored
     } | ConvertTo-Json -Depth 6)
     exit 0
 }
@@ -364,81 +608,47 @@ if ($Action -eq "unregister") {
 if ($Action -eq "register") {
     if (-not $PluginId) { throw "register 需要指定 -PluginId" }
     if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) {
-        throw "未找到 Antigravity.exe，无法注册自动恢复启动器。"
+        throw "未找到 Antigravity.exe，无法注册更新自愈守护。"
     }
-    $sourceLauncherJs = Join-Path $PSScriptRoot "agy_launcher.js"
-    Write-LauncherShim $resolvedLauncherDir $sourceLauncherJs $exePath
 
+    $legacyRes = Restore-LegacyShortcuts $manifest $resolvedLauncherDir
     $manifest.appDir = $resolvedAppDir
     $manifest.plugins[$PluginId] = Get-PluginDescriptor $PluginId $PluginDir
 
-    $roots = if ($ShortcutRoots -and $ShortcutRoots.Count -gt 0) { $ShortcutRoots } else { Get-DefaultShortcutRoots }
-    $wsh = New-Object -ComObject WScript.Shell
-    $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
-    $launchVbsPath = Join-Path $resolvedLauncherDir "launch.vbs"
+    $sourceLauncherJs = Join-Path $PSScriptRoot "agy_launcher.js"
+    Write-GuardFiles $resolvedLauncherDir $sourceLauncherJs $exePath
 
-    $hooked = @()
-    $skipped = @()
+    # Invalidate cached verified sig so guard inspects current app.asar if needed
+    $stateFile = Join-Path $resolvedLauncherDir "guard_state.txt"
+    if (Test-Path -LiteralPath $stateFile) {
+        Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+    }
+    Save-Manifest $manifestPath $manifest
 
-    foreach ($rootDir in $roots) {
-        if (-not $rootDir -or -not (Test-Path -LiteralPath $rootDir)) { continue }
-        $links = Get-ChildItem -LiteralPath $rootDir -Filter "*Antigravity*.lnk" -Recurse -File -ErrorAction SilentlyContinue
-        foreach ($lnk in $links) {
-            try {
-                $sc = $wsh.CreateShortcut($lnk.FullName)
-                $t = [string]$sc.TargetPath
-                $a = [string]$sc.Arguments
-                $leaf = if ($t) { Split-Path -Leaf $t } else { "" }
-                $isAgyExe = ($leaf -ieq "Antigravity.exe")
-                $isHooked = ($leaf -ieq "wscript.exe") -and ($a -match "launch\.vbs")
-                if (-not $isAgyExe -and -not $isHooked) { continue }
-
-                $scId = Get-ShortcutId $lnk.FullName
-                if (-not $isHooked) {
-                    $manifest.shortcuts[$scId] = [ordered]@{
-                        path = $lnk.FullName
-                        targetPath = $t
-                        arguments = $a
-                        workingDirectory = [string]$sc.WorkingDirectory
-                        iconLocation = [string]$sc.IconLocation
-                        description = [string]$sc.Description
-                    }
-                } elseif (-not $manifest.shortcuts.Contains($scId)) {
-                    $manifest.shortcuts[$scId] = [ordered]@{
-                        path = $lnk.FullName
-                        targetPath = $exePath
-                        arguments = ""
-                        workingDirectory = $resolvedAppDir
-                        iconLocation = "$exePath,0"
-                        description = [string]$sc.Description
-                    }
-                }
-
-                $savedOrig = $manifest.shortcuts[$scId]
-                $origTargetExe = if ($savedOrig.targetPath -and (Test-Path -LiteralPath $savedOrig.targetPath)) { [string]$savedOrig.targetPath } else { $exePath }
-                $origIcon = [string]$savedOrig.iconLocation
-                $desiredIcon = if ([string]::IsNullOrWhiteSpace($origIcon) -or $origIcon.StartsWith(",")) { "$origTargetExe,0" } else { $origIcon }
-
-                $sc.TargetPath = $wscriptExe
-                $sc.Arguments = ("//B //NoLogo `"{0}`" --shortcut-id={1} --" -f $launchVbsPath, $scId)
-                $sc.WorkingDirectory = if ($savedOrig.workingDirectory) { [string]$savedOrig.workingDirectory } else { $resolvedAppDir }
-                $sc.IconLocation = $desiredIcon
-                $sc.Save()
-                $hooked += $lnk.FullName
-            } catch {
-                $skipped += ("{0}: {1}" -f $lnk.FullName, $_.Exception.Message)
-            }
+    if (-not $SkipStartup) {
+        if (-not (Test-Path -LiteralPath $RUN_REG_PATH)) {
+            New-Item -Path $RUN_REG_PATH -Force | Out-Null
         }
+        $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+        $guardVbsPath = Join-Path $resolvedLauncherDir "guard.vbs"
+        Set-ItemProperty -LiteralPath $RUN_REG_PATH -Name $RUN_VALUE_NAME -Value "`"$wscriptExe`" //B //NoLogo `"$guardVbsPath`""
     }
 
-    Save-Manifest $manifestPath $manifest
+    [void](Stop-GuardProcess $resolvedLauncherDir)
+    $guardRunning = $false
+    if (-not $NoStartGuard) {
+        $guardRunning = Start-GuardProcess $resolvedLauncherDir
+    }
+
     Write-Output ([ordered]@{
         action = "register"
         pluginId = $PluginId
         launcherDir = $resolvedLauncherDir
+        mode = "guard"
         plugins = @($manifest.plugins.Keys)
-        hookedShortcuts = $hooked
-        skippedShortcuts = $skipped
+        startupRegistered = (Test-StartupRegistered $resolvedLauncherDir)
+        guardRunning = $guardRunning
+        restoredLegacyShortcuts = $legacyRes.restored
     } | ConvertTo-Json -Depth 6)
     exit 0
 }

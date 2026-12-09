@@ -187,7 +187,10 @@ if ($launcherSetup) {
         try {
             $uObj = $uJson | ConvertFrom-Json
             if ($uObj.restoredShortcuts -and @($uObj.restoredShortcuts).Count -gt 0) {
-                Write-Host ("🔓 已还原 {0} 个快捷方式为原版直连 Antigravity.exe。" -f @($uObj.restoredShortcuts).Count) -ForegroundColor Cyan
+                Write-Host ("🔓 已还原 {0} 个旧版快捷方式为原版直连 Antigravity.exe。" -f @($uObj.restoredShortcuts).Count) -ForegroundColor Cyan
+            }
+            if ($uObj.guardStopped -or $uObj.startupRemoved) {
+                Write-Host "🛑 所有自愈插件已卸载，后台更新自愈守护与开机自启已清理。" -ForegroundColor Cyan
             }
         } catch {}
     }

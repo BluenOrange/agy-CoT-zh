@@ -160,6 +160,7 @@ if ($Verify -or $ExpectPatched) {
     $info = ($res.Stdout -split "`r?`n" | Select-Object -Last 1) | ConvertFrom-Json
     $launcherManifest = Join-Path (Get-UserHome) ".gemini\config\agy-launcher\manifest.json"
     $launcherReg = $false
+    $guardRunning = $false
     if (Test-Path -LiteralPath $launcherManifest) {
         try {
             $lm = ([System.IO.File]::ReadAllText($launcherManifest, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
@@ -168,8 +169,18 @@ if ($Verify -or $ExpectPatched) {
             }
         } catch {}
     }
+    $launcherSetup = Resolve-PluginFile "launcher_setup.ps1"
+    if ($launcherSetup) {
+        try {
+            $stOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $launcherSetup -Action "status" -AppDir $resolvedDir 2>$null
+            if ($LASTEXITCODE -eq 0 -and $stOut) {
+                $stObj = $stOut | ConvertFrom-Json
+                $guardRunning = [bool]$stObj.guardRunning
+            }
+        } catch {}
+    }
     Write-Host ("ℹ️ Antigravity 目录: {0}" -f $resolvedDir) -ForegroundColor Gray
-    Write-Host ("   版本: {0} | 已注入思考翻译: {1} | Meme 共存: {2} | 会话统计共存: {3} | 更新自愈启动器: {4}" -f $info.version, $info.patched, $info.memePreserved, $info.convStatsPreserved, $launcherReg) -ForegroundColor Cyan
+    Write-Host ("   版本: {0} | 已注入思考翻译: {1} | Meme 共存: {2} | 会话统计共存: {3} | 更新自愈守护: {4} (运行中: {5})" -f $info.version, $info.patched, $info.memePreserved, $info.convStatsPreserved, $launcherReg, $guardRunning) -ForegroundColor Cyan
     Write-Output $res.Stdout
     exit 0
 }
@@ -228,11 +239,10 @@ if (-not $NoLauncher) {
         if ($LASTEXITCODE -eq 0 -and $lJson) {
             try {
                 $lObj = $lJson | ConvertFrom-Json
-                $cnt = if ($lObj.hookedShortcuts) { @($lObj.hookedShortcuts).Count } else { 0 }
-                Write-Host ("🛡️ 已启用更新自愈启动器（关联 {0} 个桌面/开始菜单快捷方式，AGY 更新后下次打开将自动重打补丁）" -f $cnt) -ForegroundColor Cyan
+                Write-Host ("🛡️ 已启用后台更新自愈守护（不改任何快捷方式，开机自启={0}，运行中={1}；AGY 更新后退出客户端瞬间自动恢复补丁）" -f [bool]$lObj.startupRegistered, [bool]$lObj.guardRunning) -ForegroundColor Cyan
             } catch {}
         } else {
-            Write-Warning "注册更新自愈启动器时出现警告，但不影响主补丁使用。"
+            Write-Warning "注册更新自愈守护时出现警告，但不影响主补丁使用。"
         }
     }
 }

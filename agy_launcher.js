@@ -32,7 +32,7 @@ function appendLog(logPath, line) {
     }
     fs.writeFileSync(logPath, `${existing}[${new Date().toISOString()}] ${line}\n`, 'utf8');
   } catch {
-    // Logging must never prevent Antigravity from starting
+    // Logging must never block guard or launch
   }
 }
 
@@ -43,10 +43,13 @@ function parseCliArgs(argv) {
   let shortcutId = '';
   let manifestPath = '';
   let dryRunOut = '';
+  let healOnly = false;
 
   for (let i = 0; i < launcherArgs.length; i++) {
     const a = launcherArgs[i];
-    if (a.startsWith('--shortcut-id=')) {
+    if (a === '--heal-only') {
+      healOnly = true;
+    } else if (a.startsWith('--shortcut-id=')) {
       shortcutId = a.slice('--shortcut-id='.length);
     } else if (a === '--shortcut-id' && i + 1 < launcherArgs.length) {
       shortcutId = launcherArgs[++i];
@@ -61,7 +64,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { shortcutId, manifestPath, dryRunOut, extraArgs };
+  return { shortcutId, manifestPath, dryRunOut, healOnly, extraArgs };
 }
 
 function parseCommandLineArgs(argStr) {
@@ -216,7 +219,7 @@ function buildNodePatchEnv(extraEnv) {
 
 function main() {
   const t0 = Date.now();
-  const { shortcutId, manifestPath: manifestOverride, dryRunOut, extraArgs } = parseCliArgs(process.argv.slice(2));
+  const { shortcutId, manifestPath: manifestOverride, dryRunOut, healOnly, extraArgs } = parseCliArgs(process.argv.slice(2));
   const manifestPath = manifestOverride || path.join(__dirname, 'manifest.json');
   const logPath = path.join(path.dirname(manifestPath), 'launcher.log');
 
@@ -257,7 +260,9 @@ function main() {
     try {
       entries = readAsarEntriesText(asarPath, [MAIN_REL, PRELOAD_REL]);
     } catch (err) {
-      appendLog(logPath, `WARN readAsar failed: ${err && err.message ? err.message : String(err)}`);
+      const errMsg = err && err.message ? err.message : String(err);
+      errors.push({ id: 'asar_read', error: errMsg });
+      appendLog(logPath, `WARN readAsar failed: ${errMsg}`);
     }
 
     const mainText = entries[MAIN_REL];
@@ -308,6 +313,7 @@ function main() {
 
   if (dryRunOut) {
     const payload = {
+      healOnly,
       exePath,
       finalArgs,
       workDir,
@@ -318,7 +324,12 @@ function main() {
       elapsedMs: Date.now() - t0,
     };
     fs.writeFileSync(dryRunOut, JSON.stringify(payload, null, 2), 'utf8');
+    if (healOnly) process.exit(errors.length > 0 ? 2 : 0);
     return;
+  }
+
+  if (healOnly) {
+    process.exit(errors.length > 0 ? 2 : 0);
   }
 
   const child = spawn(exePath, finalArgs, {
